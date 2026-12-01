@@ -96,7 +96,7 @@ def target_flags(target):
     rules = f'{DKP}/libounce/switch2_rules'
     if not os.path.isfile(rules):
         sys.exit('This needs ounce-devkit (libounce), which isn\'t installed:\n'
-                 '  https://github.com/ouncebrew/ounce-devkit  (sh install.sh, in devkitPro\'s msys2 shell)')
+                 '  https://github.com/ouncebrew/ounce-devkit  (sh install.sh' + (', in devkitPro\'s msys2 shell' if os.name == 'nt' else '') + ')')
     return (['-D__SWITCH__', '-D__SWITCH2__', f'-I{DKP}/libounce/include', f'-I{DKP}/portlibs/switch2/include'],
             [f'-specs={DKP}/libounce/switch.specs', f'-L{DKP}/portlibs/switch2/lib', f'-L{DKP}/libounce/lib', '-lEGL', '-lGLESv2', '-lglapi', '-ldrm_nouveau', '-lnx'])
 

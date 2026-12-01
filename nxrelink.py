@@ -160,6 +160,14 @@ PACKAGES = [('Cryptodome', 'pycryptodomex', 'opens the game\'s NSP with your key
 
 
 DEVKITPRO = 'https://devkitpro.org/wiki/Getting_Started'
+DEVKITPRO_PACMAN = 'https://devkitpro.org/wiki/devkitPro_pacman'
+# How devkitPro's packages are installed here: Windows has devkitPro's msys2 shell; a Linux that has pacman of its own (Arch)
+# uses it, with devkitPro's repositories added to it; the others have devkitPro's dkp-pacman.
+WINDOWS = os.name == 'nt'
+ARCH = not WINDOWS and not shutil.which('dkp-pacman') and bool(shutil.which('pacman'))
+SWITCH_DEV = ('dkp-pacman -S switch-dev' if WINDOWS else
+              'sudo pacman -S switch-dev  (after adding devkitPro\'s repositories to pacman)' if ARCH else 'sudo dkp-pacman -S switch-dev')
+OUNCE_HOW = 'after devkitPro: get ounce-devkit and run  sh install.sh' + ('  in devkitPro\'s msys2 shell' if WINDOWS else '')
 DEVKITPRO_WINDOWS = 'https://github.com/devkitPro/installer/releases/latest'
 OUNCE = 'https://github.com/ouncebrew/ounce-devkit'
 
@@ -172,7 +180,8 @@ def links(what):
     if 'ounce' in what:
         return [('ounce-devkit: download and instructions', OUNCE)]
     if what.startswith(('devkitA64', 'libnx', 'elf2nro')):
-        return ([('devkitPro installer for Windows', DEVKITPRO_WINDOWS)] if os.name == 'nt' else []) + [('devkitPro: Getting Started', DEVKITPRO)]
+        return ([('devkitPro installer for Windows', DEVKITPRO_WINDOWS)] if WINDOWS else
+                [('devkitPro pacman: its repositories', DEVKITPRO_PACMAN)]) + [('devkitPro: Getting Started', DEVKITPRO)]
     return []
 
 
@@ -212,10 +221,10 @@ def setup(install=True, quiet=False):
     exe = '.exe' if os.name == 'nt' else ''
     checks = [
         (f'{d}/devkitA64/bin/aarch64-none-elf-gcc{exe}', 'devkitA64 (the compiler)', 'every game',
-         'install devkitPro, choosing "Switch Development" (the switch-dev group)', True),
-        (f'{d}/libnx/lib/libnx.a', 'libnx', 'a Switch', 'devkitPro\'s switch-dev group:  dkp-pacman -S switch-dev', SWITCH),
-        (f'{d}/tools/bin/elf2nro{exe}', 'elf2nro and nacptool (switch-tools)', 'every game', 'devkitPro\'s switch-dev group:  dkp-pacman -S switch-dev', True),
-        (f'{d}/libounce/lib/libounce.a', 'ounce-devkit (libounce)', FOR_2, 'after devkitPro: get ounce-devkit and run  sh install.sh  in devkitPro\'s msys2 shell',
+         'install devkitPro, choosing "Switch Development" (the switch-dev group)' if WINDOWS else f'devkitPro\'s switch-dev group:  {SWITCH_DEV}', True),
+        (f'{d}/libnx/lib/libnx.a', 'libnx', 'a Switch', f'devkitPro\'s switch-dev group:  {SWITCH_DEV}', SWITCH),
+        (f'{d}/tools/bin/elf2nro{exe}', 'elf2nro and nacptool (switch-tools)', 'every game', f'devkitPro\'s switch-dev group:  {SWITCH_DEV}', True),
+        (f'{d}/libounce/lib/libounce.a', 'ounce-devkit (libounce)', FOR_2, OUNCE_HOW,
          SWITCH2),
     ]
     for path, what, for_what, how, wanted in checks:
