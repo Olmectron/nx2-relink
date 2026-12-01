@@ -144,6 +144,8 @@ class App:
         # method be chosen: each build then asks which, the port being the default. A Switch game's NSP has that method alone.)
         self.layered = tk.BooleanVar(value=False)
         self.memory, self.whole, self.long_log = tk.StringVar(value=''), tk.StringVar(value='auto'), tk.BooleanVar(value=False)
+        # (HIGHLY EXPERIMENTAL, runtime/svc.c: the file "vamm" put in a port's folder when it is installed)
+        self.vamm = tk.BooleanVar(value=False)
         self.aocs = []
         self.also = []  # (sources of the user's own built into a port: the advanced page)
         self.also_text = tk.StringVar(value='none')
@@ -718,6 +720,16 @@ class App:
         ttk.Checkbutton(c, text='When installing, turn on the port\'s detailed log (the file "debug" in its folder on the card)', variable=self.long_log).pack(anchor='w')
         self.label(c, 'The port then writes every call the game makes to log.txt: much slower, and a large file. Delete "debug" from the port\'s folder to turn it off.',
                    soft=True, justify='left').pack(anchor='w', pady=(8, 0))
+        if SWITCH2:
+            c = self.card(page, None, 'HIGHLY EXPERIMENTAL: memory for a game started over one that has no "system resource"')
+            ttk.Checkbutton(c, text='When installing, let the port give the game the memory it maps as it runs (the file "vamm" in its folder on the card)',
+                            variable=self.vamm).pack(anchor='w')
+            self.label(c, 'For a game that ends at its start, when its log says of the system resource: THERE IS NONE. A port has what the game the\n'
+                          'homebrew menu was started over has, and a game that maps memory as it runs can\'t under one that has none. With this, the\n'
+                          'port gives that memory itself, out of its own heap. It was tried with one game. The game may be refused memory later, where\n'
+                          'it would not be on its console, and end or misbehave: use at your own risk. Starting the homebrew menu over a game that has\n'
+                          'a system resource is the sure way. Delete "vamm" from the port\'s folder to turn it off. The README says how it works.',
+                       soft=True, justify='left').pack(anchor='w', pady=(8, 0))
         row = tk.Frame(page, bg=BG)
         row.pack(fill='x', padx=20, pady=14)
         ttk.Button(row, text='Restore the defaults', style='Soft.TButton', command=self.defaults).pack(side='left')
@@ -758,6 +770,7 @@ class App:
         self.memory.set('')
         self.whole.set('auto')
         self.long_log.set(False)
+        self.vamm.set(False)
         self.layered.set(False)
         self.clear_also()
 
@@ -951,7 +964,7 @@ class App:
                 messagebox.showwarning('No address', 'Type the console\'s address. The FTP server has to be open on it.')
                 return None
             where = ['--ftp', host]
-        return where + ['--sd-format', self.fmt.get()] + (['--long-log'] if self.long_log.get() else [])
+        return where + ['--sd-format', self.fmt.get()] + (['--long-log'] if self.long_log.get() else []) + (['--vamm'] if switch2_port and self.vamm.get() else [])
 
     def game_args(self, with_dlc=True):
         game = self.game.get().strip()

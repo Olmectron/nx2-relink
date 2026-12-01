@@ -83,6 +83,7 @@ void nx2_heap_live(u64 base, u64 host, u64 most);  // (a Switch 2 game's: no blo
 
 // gl2.c (Switch 2): the game's imports that go to the host's OpenGL, or nowhere, in place of the SDK's graphics driver
 void *nx2_override(const char *name);  // what an import of this name is bound to, or null: the modules' own
+void *nx2_vamm_override(const char *name);   // svc.c: the same for a game's stretches of address space, when the port gives them (<folder>/vamm)
 void *nx2_audio_override(const char *name);  // audio2.c: the same for the game's sound
 void *nx2_nvn_override(const char *name);    // nvn2.c: the same for a game that draws with NVN
 void *nx2_through_host(void *target);        // a host function, as the game may call it (through nx2_host_call)

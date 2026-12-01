@@ -9,6 +9,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 
@@ -53,6 +54,11 @@ HELP_SWITCH = f"""{TOOL} {VERSION}: a Switch game you own, made into a homebrew 
   ADVANCED option of make and install:
       --long-log                     with --sd or --ftp: the port writes its detailed log from its first run (the file "debug"
                                      in its folder; much slower, and a large file. Delete "debug" to turn it off)
+      --vamm                         HIGHLY EXPERIMENTAL, with --sd or --ftp (make, install, remake): for a game that ends at its
+                                     start because the game the homebrew menu was started over has no "system resource" (the log
+                                     says THERE IS NONE). The port then gives the game the memory it maps as it runs out of its own
+                                     heap (the file "vamm" in its folder; --no-vamm on install takes it out). Use at your own risk:
+                                     the README says how it works and what it can't do
       --layeredfs                    EXPERIMENTAL, no port: the game's code and files put on the card as they are, with a small
                                      program, "<name> (direct)", that has kaiHEN's LayeredFS serve them in place of a game
                                      installed on the console (the game itself if it is; else the one the homebrew menu was
@@ -129,6 +135,11 @@ HELP_SWITCH2 = f"""{TOOL} {VERSION}: a game you own, from its NUP container or a
                                      program: "all" leaves a game that loads its own no room for them
       --long-log                     with --sd or --ftp: the port writes its detailed log from its first run (the file "debug"
                                      in its folder; slower, and larger)
+      --vamm                         HIGHLY EXPERIMENTAL, with --sd or --ftp (make, install, remake): for a game that ends at its
+                                     start because the game the homebrew menu was started over has no "system resource" (the log
+                                     says THERE IS NONE). The port then gives the game the memory it maps as it runs out of its own
+                                     heap (the file "vamm" in its folder; --no-vamm on install takes it out). Use at your own risk:
+                                     the README says how it works and what it can't do
       --layeredfs                    EXPERIMENTAL, no port: the game's code and files put on the card as they are, with a small
                                      program, "<name> (direct)", that has kaiHEN's LayeredFS serve them in place of a game
                                      installed on the console (the game itself if it is; else the one the homebrew menu was
@@ -337,6 +348,7 @@ def cmd_make(args):
     also = take(args, '--also', many=True) or []
     nro_only = flag(args, '--nro-only')
     no_romfs, long_log = flag(args, '--no-romfs') or nro_only, flag(args, '--long-log')
+    vamm = flag(args, '--vamm')
     layered = flag(args, '--layeredfs')
     if len(args) != 1 or (sd and ftp):
         sys.exit(HELP)
@@ -346,7 +358,7 @@ def cmd_make(args):
     if game.lower().endswith('.nup') or os.path.isdir(game):
         if not SWITCH2:
             sys.exit(f'{game} is a NUP container or a folder. {TOOL} takes a Switch game\'s NSP: that kind of dump is nx2-relink\'s.')
-        return make_switch2(game, update, name, shown, sd, ftp, ttx, fmt, no_romfs, memory, whole, long_log, also)
+        return make_switch2(game, update, name, shown, sd, ftp, ttx, fmt, no_romfs, memory, whole, long_log, also, vamm)
     if not SWITCH:
         # (a Switch game's NSP is taken by nx2-relink only with --layeredfs: a port of a Switch game for a Switch 2 (its shaders
         # translated, the host's OpenGL in its driver's place) doesn't work for most games yet, and isn't in this tool)
@@ -449,7 +461,7 @@ def advanced(memory, whole, also=()):
     return out
 
 
-def make_switch2(game, update, name, shown, sd, ftp, ttx, fmt, no_romfs, memory=None, whole=None, long_log=False, also=()):
+def make_switch2(game, update, name, shown, sd, ftp, ttx, fmt, no_romfs, memory=None, whole=None, long_log=False, also=(), vamm=False):
     """A Switch 2 game, from its NUP container or a folder of its loose files: its own SDK does the drawing, so nothing of a Switch
     game's port is needed but the relinking (no keys: a dump of these isn't encrypted; no shaders translated; no check of what it
     asks, which is of a Switch's). Its updates are laid over it by tools/game2.py."""
@@ -466,9 +478,11 @@ def make_switch2(game, update, name, shown, sd, ftp, ttx, fmt, no_romfs, memory=
     if sd or ftp:
         phase(2, steps, f'{name}: put on the card, with the game\'s files made into one image as they go')
         run([PY, f'{ROOT}/tools/install.py', name, '--target', 'switch2', '--sd-format', fmt] + (['--sd', sd] if sd else ['--ftp', ftp]) +
-            (['--ttx', ttx] if ttx else []) + (['--no-romfs'] if no_romfs else []) + (['--long-log'] if long_log else []))
+            (['--ttx', ttx] if ttx else []) + (['--no-romfs'] if no_romfs else []) + (['--long-log'] if long_log else []) + (['--vamm'] if vamm else []))
         phase(steps, steps, f'{name}: done. It is on the card: open it from the homebrew menu (the folder "nx2-relink"), started over a game')
     else:
+        if vamm:
+            print(f'--vamm is put on a card: give it again with  {ME} install {name} --vamm --sd <drive>   (or --ftp <host>)')
         phase(steps, steps, f'{name}: done. To put it on a console\'s card:  {ME} install {name} --sd <drive>   (or --ftp <host>)')
 
 
@@ -495,6 +509,7 @@ def cmd_remake(args):
     kept when the port was made (build/<name>_nsp, with what was said of it then: its memory, its modules, its name and icon),
     so no dump has to be there. With a card, each one's program is copied to it; the game's files on the card are left."""
     sd, ftp, fmt = take(args, '--sd'), take(args, '--ftp'), take(args, '--sd-format', 'auto')
+    vamm = flag(args, '--vamm')  # (HIGHLY EXPERIMENTAL, tools/install.py: the file "vamm" put in each port's folder on the card)
     if sd and ftp:
         sys.exit(HELP)
     ports = built()
@@ -510,7 +525,8 @@ def cmd_remake(args):
         print(f'\n-- {k + 1} of {len(names)}: {name} ({ports[name][0]})')
         run([PY, f'{ROOT}/tools/build.py', f'{ROOT}/build/{name}_nsp/exefs', '--name', name, '--target', 'switch2'])
         if sd or ftp:
-            run([PY, f'{ROOT}/tools/install.py', name, '--target', 'switch2', '--sd-format', fmt, '--no-romfs'] + (['--sd', sd] if sd else ['--ftp', ftp]))
+            run([PY, f'{ROOT}/tools/install.py', name, '--target', 'switch2', '--sd-format', fmt, '--no-romfs'] + (['--sd', sd] if sd else ['--ftp', ftp]) +
+                (['--vamm'] if vamm else []))
     phase(2, 2, f'done: {len(names)} port(s) built again' + ('; their programs are on the card' if sd or ftp else
                                                              f'. To put one on a card:  {ME} install <name> --sd <drive> --nro-only'))
 

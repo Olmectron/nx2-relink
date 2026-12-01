@@ -249,7 +249,7 @@ int main(int argc, char **argv) {
                     const u64 made_for = (u64)NX2_GAME_SYSRES_KB << 10;
                     nx2_log("[nx2] memory the system keeps for a program's own mappings (\"system resource\"): the title this was started over has %u MB; the game was made for %u MB%s\n",
                             there >> 20, made_for >> 20,
-                            !there && made_for ? ". THERE IS NONE: a game that maps memory as it runs can't here, and may end at its start. Started over a title that has some, it would have it"
+                            !there && made_for ? ". THERE IS NONE: a game that maps memory as it runs can't here, and may end at its start. Started over a title that has some, it would have it. (HIGHLY EXPERIMENTAL, for it under this one: install the port with --vamm, or put an empty file <folder>/vamm, and the port gives the game that memory itself, out of its heap. The README says what that costs)"
                             : "");
                 }
             }

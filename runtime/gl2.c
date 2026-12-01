@@ -760,6 +760,10 @@ void *nx2_override(const char *name) {
     // the port's to give.
     if (!strcmp(name, "_ZN2nn4diag6detail21GetProcessNamePointerEPPKcPm")) return process_name;
 #ifdef NX2_GAME_MB
+    {  // (svc.c: a try, <folder>/vamm, for a game that maps memory as it runs under a title that has no system resource)
+        void *mine = nx2_vamm_override(name);
+        if (mine) return mine;
+    }
     // (A try: the thread that starts the amiibo library never comes back from it. A game is closed by the system a
     // moment after that thread's start, every run; 2026-11-24.)
     {  // (tries, chosen by <folder>/nfptry: letters for what is left out)

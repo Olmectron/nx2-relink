@@ -12,6 +12,10 @@
                                    --no-romfs is the same
       --no-shaders                 not the translated shaders (a Switch 2's; they are on the card already)
       --long-log                   the file "debug" is put in the port's folder: its detailed log, from its first run
+      --vamm                       HIGHLY EXPERIMENTAL, a Switch 2 game's port: the file "vamm" is put in the port's folder. Started
+                                   over a game that has no system resource, the port then gives the game the memory it maps as it
+                                   runs out of its own heap (runtime/svc.c; the README says what that is and what it costs)
+      --no-vamm                    the file "vamm" is taken out of the port's folder
 
 A Switch 2 game (built from a NUP container or a folder of loose files, tools/build.py) has no RomFS image on this computer: it
 is made from the dump as it is sent (tools/game2.py: the game's files with its updates' laid over them), 9 GB of it for one game,
@@ -225,6 +229,10 @@ def main():
     long_log = '--long-log' in args
     if long_log:
         args.remove('--long-log')
+    vamm, no_vamm = '--vamm' in args, '--no-vamm' in args
+    for a in ('--vamm', '--no-vamm'):
+        if a in args:
+            args.remove(a)
     if len(args) != 1 or bool(sd) == bool(ftp) or target not in ('switch', 'switch2') or fmt not in ('fat32', 'exfat', 'auto'):
         sys.exit(__doc__)
     name = args[0]
@@ -306,6 +314,18 @@ def main():
     if long_log:
         open(f'{src_dir}/debug', 'w').write('the port writes its detailed log while this file is in its folder\n')
         jobs.append((f'{src_dir}/debug', f'{home}/debug', False))
+    # (HIGHLY EXPERIMENTAL, runtime/svc.c: the port's own "virtual address memory", for a game started over a title with no system
+    # resource. The port looks for the file, not in it.)
+    if vamm and not no_vamm and target == 'switch2' and info.get('switch2'):
+        open(f'{src_dir}/vamm', 'w').write('HIGHLY EXPERIMENTAL: while this file is in its folder, a port started over a game that has no system resource '
+                                           'gives its game the memory it maps as it runs out of its own heap. Delete this file to turn that off.\n')
+        jobs.append((f'{src_dir}/vamm', f'{home}/vamm', False))
+        print(f'  HIGHLY EXPERIMENTAL: {home}/vamm is put on the card. Use at your own risk; delete that file (or install with --no-vamm) to turn it off')
+    elif vamm:
+        print('  --vamm is for a Switch 2 game\'s port: nothing done for it')
+    if no_vamm and 'vamm' in card.listing(home):
+        card.remove(f'{home}/vamm')
+        print(f'  {home}/vamm: removed')
     wrong = 0
     for src, dst, image in jobs:
         size = os.path.getsize(src)

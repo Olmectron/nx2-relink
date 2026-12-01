@@ -3,6 +3,9 @@
 // the system: the heap (the host's is this program's own), the ends (exit, break), and the debug string. Every number is counted, and
 // its first uses logged with where in the game they came from, which is the map of what a game needs.
 // Runs on the game's threads: no C library, no thread-local storage (see log.c).
+#include <stdio.h>
+#include <string.h>
+
 #include <switch.h>
 
 #include "nx2.h"
@@ -20,6 +23,217 @@ void nx2_heap_set(void *base, u64 size) { heap_base = base, heap_max = size; }
 // the game is told it has, and the most it may ask as a heap.
 static u64 live_base, live_host;
 void nx2_heap_live(u64 base, u64 host, u64 most) { live_base = base, live_host = host, heap_max = most; }
+
+#if defined(__SWITCH2__) && defined(NX2_GAME_MB)
+// A TRY (<folder>/vamm): the game's "virtual address memory" given by the port, under a title that has no system resource.
+// A game reserves a stretch of address space (nn::os::AllocateAddressRegion) and has memory put in it page by page as it goes
+// (AllocateMemoryPages, which is the kernel's MapPhysicalMemory). The kernel refuses that to a program whose title has no system
+// resource, and the game's SDK, which asks for the figure as it starts, then never sets its manager of such stretches up: the
+// first AllocateAddressRegion reads through a null pointer there (sdk's VammManager, its field at 0x40), which is the data abort
+// a game ended with at its start (crash report, 2026-11-30). Tested with one pair only: the port of The Legend of Zelda:
+// Ocarina of Time, started over Donkey Kong Bananza. Nothing in a port can map memory at an address of the SDK's choosing
+// without that call, so the four functions the game imports are answered here instead, out of the one thing a program may make
+// larger where it stands: the kernel's heap. The stretches are handed out after the game's own heap, and the heap is made larger
+// to reach the last page asked for. So memory is taken up to the highest page in use, not page by page: a game that fills its
+// stretch from the bottom costs what it uses, one that uses its far end costs the whole of it. A page given back is cleared
+// (the kernel's are, when mapped again) and stays the process's. The game's heap can't change size once a stretch is handed out.
+// (A game hands these out by the hundred, most of 64 KB, for its threads and small heaps, and gives them back as it goes: 64 of
+// them were all taken a moment into a game's start, and it ended at the first refusal; log, 2026-12-01. They are kept in the
+// order of their addresses, and a new one goes in the lowest gap it fits, so that what is in use stays low and the heap short.)
+#define VAMM_MOST 8192
+// (No addresses are left between two: the SDK leaves some, which cost it nothing, and here every address up to the highest page
+// in use is memory. With 64 KB after each, 3931 stretches took the last of the process's memory, 2640 MB of heap, and the kernel
+// refused the game 23 mappings; log, 2026-12-01.)
+#define VAMM_GAP 0ull
+static struct {
+    u64 at, size, pages;  // (pages: bytes the game has asked memory for in it, and not given back)
+} vamm_regions[VAMM_MOST];
+static u64 vamm_reserved, vamm_paged;  // (the sums of the two, over the stretches handed out now)
+static u32 vamm_count, vamm_most_seen;
+static u32 vamm_lock, vamm_said;
+static int vamm_on;
+static u64 vamm_base, vamm_off, vamm_room, vamm_top;  // (vamm_off: the kernel's heap up to the first stretch; vamm_top: bytes of heap after it)
+
+static int vamm_say(void) {
+    const u32 k = __atomic_add_fetch(&vamm_said, 1, __ATOMIC_RELAXED);
+    return k <= 24 || (k & (k - 1)) == 0;
+}
+
+// (the stretch an address is in: the last one that begins at or before it, if it reaches so far)
+static int vamm_region_of(u64 at, u64 size) {
+    u32 lo = 0, hi = vamm_count;
+    while (lo < hi) {
+        const u32 mid = (lo + hi) / 2;
+        if (vamm_regions[mid].at <= at) lo = mid + 1;
+        else hi = mid;
+    }
+    if (!lo || at + size < at) return -1;
+    return at + size <= vamm_regions[lo - 1].at + vamm_regions[lo - 1].size ? (int)(lo - 1) : -1;
+}
+
+// (the part of a stretch that has memory under it, cleared)
+static void vamm_clear(u64 at, u64 size) {
+    const u64 end = vamm_base + vamm_top;
+    if (at >= end) return;
+    if (at + size > end) size = end - at;
+    __builtin_memset((void *)at, 0, size);
+}
+
+static u32 vamm_region(u64 *out, u64 size) {
+    u32 rc = 0, count = 0;
+    u64 at = 0;
+    nx2_spin_lock(&vamm_lock);
+    if (!vamm_base && live_base) {
+        u64 region = 0, region_size = 0;
+        svcGetInfo(&region, InfoType_HeapRegionAddress, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&region_size, InfoType_HeapRegionSize, CUR_PROCESS_HANDLE, 0);
+        vamm_off = (live_host + heap_now + 0x1FFFFF) & ~0x1FFFFFull;
+        vamm_base = live_base + vamm_off;
+        vamm_room = region + region_size > vamm_base ? region + region_size - vamm_base : 0;
+        nx2_log("[vamm] the game's stretches of address space are the port's to give (<folder>/vamm): from %x, after the game's heap of %u MB; "
+                "%u MB of addresses there, to the end of the heap's part of the address space (%x, %u MB)\n",
+                vamm_base, heap_now >> 20, vamm_room >> 20, region, region_size >> 20);
+        // (the other parts of the address space a program may map its own memory into, for a way of doing this page by page)
+        u64 stack = 0, stack_size = 0, alias = 0, alias_size = 0;
+        svcGetInfo(&stack, InfoType_StackRegionAddress, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&stack_size, InfoType_StackRegionSize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&alias, InfoType_AliasRegionAddress, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&alias_size, InfoType_AliasRegionSize, CUR_PROCESS_HANDLE, 0);
+        nx2_log("[vamm] the address space's part for stacks: %u MB at %x; its part for aliases: %u MB at %x\n", stack_size >> 20, stack, alias_size >> 20, alias);
+    }
+    if (!vamm_base) {
+        rc = 0x1003;
+    } else if (!size || size > vamm_room) {
+        rc = 0x1803;  // (the SDK's "no address space left")
+    } else if (vamm_count == VAMM_MOST) {
+        rc = 0x1003;  // (its "no memory", which it gives when it can't note one more)
+    } else {
+        const u64 align = size >= 0x200000 ? 0x1FFFFF : 0xFFFF, taken = ((size + 0xFFFF) & ~0xFFFFull) + VAMM_GAP;
+        u64 from = 0;  // (as an offset from vamm_base, which is a multiple of 2 MB)
+        u32 k = 0;
+        for (;; k++) {
+            from = (from + align) & ~align;
+            const u64 limit = k < vamm_count ? vamm_regions[k].at - vamm_base : vamm_room;
+            if (from + taken <= limit || (k == vamm_count && from + size <= limit)) break;
+            if (k == vamm_count) {
+                rc = 0x1803;
+                break;
+            }
+            from = vamm_regions[k].at - vamm_base + ((vamm_regions[k].size + 0xFFFF) & ~0xFFFFull) + VAMM_GAP;
+        }
+        if (!rc) {
+            at = vamm_base + from;
+            __builtin_memmove(&vamm_regions[k + 1], &vamm_regions[k], (vamm_count - k) * sizeof *vamm_regions);
+            vamm_regions[k].at = at, vamm_regions[k].size = size, vamm_regions[k].pages = 0;
+            vamm_reserved += size;
+            count = ++vamm_count;
+        }
+    }
+    int most = 0;  // (each new most, by quarters more, is said: how many a game keeps at once)
+    if (count > vamm_most_seen + vamm_most_seen / 4 + 8) vamm_most_seen = count, most = 1;
+    const u64 reserved = vamm_reserved, paged = vamm_paged, top = vamm_top;
+    nx2_spin_unlock(&vamm_lock);
+    if (!rc) *out = at;
+    // (what a way of giving memory page by page would have to hold: the addresses handed out, and the part of them in use)
+    if (most) nx2_log("[vamm] now: %u stretches, %u MB of addresses in them, %u MB of those asked for as pages; the heap is %u MB larger for them\n",
+                      (u64)count, reserved >> 20, paged >> 20, top >> 20);
+    static u32 refusals;
+    const u32 nth = rc ? __atomic_add_fetch(&refusals, 1, __ATOMIC_RELAXED) : 0;
+    if (rc ? nth <= 16 || (nth & (nth - 1)) == 0 : most || size >= (16ull << 20) || vamm_say())
+        nx2_log("[vamm] AllocateAddressRegion of %x bytes (%u KB): %x, at %x%s; %u handed out now\n", size, size >> 10, (u64)rc, at,
+                rc == 0x1803 ? " (REFUSED: no gap of that size in the addresses after the game's heap)" : rc ? " (REFUSED: more stretches at once than the port notes)" : "",
+                (u64)(rc ? vamm_count : count));
+    return rc;
+}
+
+static u32 vamm_pages(u64 at, u64 size) {
+    u32 rc = 0, kernel = 0;
+    u64 grown = 0;
+    nx2_spin_lock(&vamm_lock);
+    const int in = vamm_region_of(at, size);
+    if (in < 0) {
+        rc = 0x1003;
+    } else {
+        const u64 need = (at + size - vamm_base + 0x1FFFFF) & ~0x1FFFFFull;
+        if (need > vamm_top) {
+            void *heap = NULL;
+            kernel = svcSetHeapSize(&heap, vamm_off + need);
+            if (kernel) rc = 0x1003;  // (the SDK's "no memory": what it makes of the kernel's refusal of a mapping)
+            else grown = need - vamm_top, vamm_top = need;
+        }
+        if (!rc) vamm_regions[in].pages += size, vamm_paged += size;
+    }
+    const u64 top = vamm_top, reserved = vamm_reserved, paged = vamm_paged, count = vamm_count;
+    nx2_spin_unlock(&vamm_lock);
+    static u32 refusals, growths;
+    const u32 nth = rc ? __atomic_add_fetch(&refusals, 1, __ATOMIC_RELAXED) : 0;
+    const u32 gth = grown ? __atomic_add_fetch(&growths, 1, __ATOMIC_RELAXED) : 0;
+    // (the heap's growth is said the first times, then when it is 16 MB or more at once or at each power of two: it grows 2 MB at a time)
+    if (rc ? nth <= 16 || (nth & (nth - 1)) == 0 : grown ? gth <= 8 || grown >= (16ull << 20) || (gth & (gth - 1)) == 0 : vamm_say())
+        nx2_log("[vamm] AllocateMemoryPages of %x bytes at %x: %x%s; the heap is %u MB larger for these stretches (%u MB more now)\n", size, at, (u64)rc,
+                rc && !kernel ? " (REFUSED: not in a stretch that was handed out)" : rc ? " (REFUSED by the kernel: no more memory)" : "", top >> 20, grown >> 20);
+    if (kernel && (nth <= 16 || (nth & (nth - 1)) == 0)) {
+        u64 total = 0, used = 0;
+        svcGetInfo(&total, InfoType_TotalMemorySize, CUR_PROCESS_HANDLE, 0);
+        svcGetInfo(&used, InfoType_UsedMemorySize, CUR_PROCESS_HANDLE, 0);
+        nx2_log("[vamm]   the kernel's answer to a heap of %u MB: %x (the process has %u KB free); %u stretches, %u MB of addresses in them, %u MB of those asked for as pages\n",
+                (vamm_off + ((at + size - vamm_base + 0x1FFFFF) & ~0x1FFFFFull)) >> 20, (u64)kernel, (total > used ? total - used : 0) >> 10, count, reserved >> 20, paged >> 20);
+    }
+    return rc;
+}
+
+static u32 vamm_pages_free(u64 at, u64 size) {
+    nx2_spin_lock(&vamm_lock);
+    const int k = vamm_region_of(at, size), in = k >= 0;
+    if (in) {
+        vamm_clear(at, size);
+        const u64 less = size < vamm_regions[k].pages ? size : vamm_regions[k].pages;
+        vamm_regions[k].pages -= less, vamm_paged -= less;
+    }
+    nx2_spin_unlock(&vamm_lock);
+    if (!in || vamm_say()) nx2_log("[vamm] FreeMemoryPages of %x bytes at %x%s\n", size, at, in ? ": cleared, and kept" : ": NOT in a stretch that was handed out; nothing done");
+    return 0;
+}
+
+static u32 vamm_region_free(u64 at) {
+    u64 size = 0;
+    nx2_spin_lock(&vamm_lock);
+    const int k = vamm_region_of(at, 0);
+    if (k >= 0 && vamm_regions[k].at == at) {
+        size = vamm_regions[k].size;
+        vamm_reserved -= size, vamm_paged -= vamm_regions[k].pages;
+        vamm_clear(at, size);
+        __builtin_memmove(&vamm_regions[k], &vamm_regions[k + 1], (vamm_count - (u32)k - 1) * sizeof *vamm_regions);
+        vamm_count--;
+    }
+    nx2_spin_unlock(&vamm_lock);
+    if (!size || vamm_say()) nx2_log("[vamm] FreeAddressRegion at %x: %s (%u KB)\n", at, size ? "given back" : "NOT one that was handed out; nothing done", size >> 10);
+    return 0;
+}
+
+static int vamm_enabled(void) { return 1; }
+
+void *nx2_vamm_override(const char *name) {
+    static int asked;
+    if (!asked) {
+        asked = 1;
+        u64 there = 0;
+        FILE *f = fopen(NX2_F("vamm"), "rb");
+        if (f) fclose(f);
+        const u32 rc = svcGetInfo(&there, 16, CUR_PROCESS_HANDLE, 0);
+        vamm_on = f && !rc && !there;
+        if (f) nx2_log("[vamm] <folder>/vamm is there: %s\n", vamm_on ? "the title this was started over has no system resource, so the game's stretches of address space are given by the port"
+                                                                      : "not used, since the title this was started over has a system resource (or the kernel didn't say): the game's SDK sees to it");
+    }
+    if (!vamm_on) return NULL;
+    if (!strcmp(name, "_ZN2nn2os21AllocateAddressRegionEPmm")) return vamm_region;
+    if (!strcmp(name, "_ZN2nn2os19AllocateMemoryPagesEmm")) return vamm_pages;
+    if (!strcmp(name, "_ZN2nn2os15FreeMemoryPagesEmm")) return vamm_pages_free;
+    if (!strcmp(name, "_ZN2nn2os17FreeAddressRegionEm")) return vamm_region_free;
+    if (!strcmp(name, "_ZN2nn2os29IsVirtualAddressMemoryEnabledEv")) return vamm_enabled;
+    return NULL;
+}
+#endif
 
 static u32 counts[0xC0];
 
@@ -1200,6 +1414,15 @@ int nx2_svc(u64 *r, u32 n) {
         const u64 size = r[1];
         if (live_base) {  // (a Switch 2 game's: the kernel's own heap, made larger after the host's part)
             void *at = NULL;
+#if defined(__SWITCH2__) && defined(NX2_GAME_MB)
+            if (vamm_base) {  // (the port's stretches of address space are after the game's heap, above: it stays the size it is)
+                nx2_log("[svc] SetHeapSize %x (%u MB): the game's heap is %u MB and stays so, with stretches of address space handed out after it (<folder>/vamm)%s\n",
+                        size, size >> 20, heap_now >> 20, size == heap_now ? "" : " (REFUSED)");
+                r[0] = size == heap_now ? 0 : 0x10801;
+                r[1] = live_base + live_host;
+                return 1;
+            }
+#endif
             // (More than the game was told of: refused with the kernel's own word for it, "limit reached". The SDK turns that
             // and "out of memory" into a result its caller may get, and ends the program on any other: a game that grows its heap
             // until it is refused was ended by the 0xD201 this used to give, which is "out of handles"; reports, 2026-11-25.)

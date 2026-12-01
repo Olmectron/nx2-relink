@@ -98,7 +98,8 @@ and loading a saved game), others to their title and first screens.
 > own description allows, not what its own game was made for. Three such things are known:
 >
 > - the **memory for graphics** the console keeps for the program;
-> - its **system resource**: without any, a program can't map memory as it runs, which some games do from their start;
+> - its **system resource**: without any, a program can't map memory as it runs, which some games do from their start
+>   (for this one there is a highly experimental way around, `--vamm`, below);
 > - the **system services** it may open.
 >
 > **Services are stood in for.** When the console refuses the host game a service that the port's game asks for, and the
@@ -223,6 +224,7 @@ A port is two things on the SD card: its program, **`/switch/nx2-relink/<name>.n
 | `log.txt`, `log.prev.txt` | The log of the last run, and of the one before |
 | `debug` | If this file exists (empty will do), the log is the detailed one |
 | `nvnnative` | If this file exists, the game's graphics driver is left unwatched: something to try for a game that doesn't start. The log then has no line of how fast the game runs |
+| `vamm` | **Highly experimental.** If this file exists, a port started over a game that has no system resource gives its game the memory it maps as it runs (see *Highly experimental: a game that maps memory, under a game that has no system resource*) |
 | `saveslots` | Optional: which save folders the game sees, by name (`slot_01`, several on separate lines) or how many (`2`). The others are moved, not deleted, to `save.archive/`, and a name brings its folder back from there |
 | **`mods/`** | **Optional: files of yours that the game gets in place of its own (below)** |
 
@@ -412,6 +414,113 @@ The program is always built for a Switch 2. A Switch game's NSP is opened with y
   held to put it back.
 
 In the window: tick it in **Advanced** to allow it; each build then asks the method (a port stays the default). A Switch game's NSP is built this way only, once it is allowed.
+
+## Highly experimental: a game that maps memory, under a game that has no system resource (`--vamm`)
+
+> [!CAUTION]
+> **Highly experimental. Use at your own risk.** This was written against one game on one console in one evening
+> (2026-12-01, system 20.0.0): the port of **The Legend of Zelda: Ocarina of Time** for Switch 2, with the homebrew menu
+> started over **Donkey Kong Bananza**, which has no system resource. That is the only pair it was tested with. There it took
+> the game from ending at its start to running at 56 to 58 pictures a second. It has not been played for long, and it has not
+> been tried with any other game, nor started over any other game. It is off unless you ask for it. A game run this way may be refused memory where it would not be on its console, and
+> may then end, misbehave, or lose what was not saved. **Back up your saves first.** Everything in the notice at the top of
+> this page applies. The sure way is still to start the homebrew menu over a game that has a system resource.
+
+**When it is for you.** A port ends at its start with a data abort, and near the top of its `log.txt` or `crash.txt` there is:
+
+```
+[nx2] memory the system keeps for a program's own mappings ("system resource"): the title this was started over has 0 MB;
+      the game was made for 48 MB. THERE IS NONE: ...
+```
+
+and the log ends at `_ZN2nn2os21AllocateAddressRegionEPmm`. If the title the port was started over has a system resource, this
+does nothing at all: the game's own SDK is left to it.
+
+**How to turn it on.** Any one of:
+
+```bash
+python nxrelink.py install mygame --nro-only --vamm --ftp 192.168.0.100:5000    # a port already on the card
+python nxrelink.py make game.nup --name mygame --vamm --sd E:                    # a new port
+python nxrelink.py remake --vamm --ftp 192.168.0.100:5000                        # every port built here
+```
+
+- in the window: **Advanced**, "let the port give the game the memory it maps as it runs", then install as usual;
+- or by hand: an empty file named `vamm` (no extension) in the port's folder, `/nx2-relink/<name>/`.
+
+The port must be built with this version of the tool or later (`remake` does that for a port built before). To turn it off,
+install with `--no-vamm`, or delete the file. When it is on and in use, the log says so:
+
+```
+[vamm] <folder>/vamm is there: the title this was started over has no system resource, so the game's stretches of
+       address space are given by the port
+```
+
+### What was wrong
+
+To the console a port *is* the game the homebrew menu was started over, with that game's allowances. One of them is its
+**system resource**, a figure in that game's description (`main.npdm`, at 0x14). A program whose title has none is refused
+the system call `MapPhysicalMemory` by the kernel: it cannot have memory put at an address of its choosing while it runs.
+
+Some Switch 2 games take a large part of their memory exactly that way. Their SDK calls it *virtual address memory*: the
+game reserves a stretch of addresses (`nn::os::AllocateAddressRegion`) and has memory put into it page by page as it goes
+(`nn::os::AllocateMemoryPages`, which is `MapPhysicalMemory`). The game this was written for keeps 2802 MB of its 8992 MB
+for that, by its own table of heaps (`VirtualAddressMemory` in its `HeapDef` file).
+
+How the crash was found: the game's `sdk` module was unpacked from the port's kept files and disassembled.
+
+- As the SDK starts, `nn::os::detail::VammManager::InitializeIfEnabled` asks the kernel for the system resource
+  (`GetInfo` 16). When the answer is 0 it sets nothing up, and the manager's field at 0x40 stays null.
+- `VammManager::AllocateAddressRegion` reads that field without a check and reads through it. With a null there, that is the
+  data abort, at the game's first reservation. The crash report ends on that call.
+
+So the game doesn't get as far as being refused memory: its SDK falls over on the missing manager.
+
+### How it works
+
+Nothing in a port can call `MapPhysicalMemory` for a title that has no system resource, and the description that says so is
+checked by the console and can't be replaced. What a program *can* always do is make its own heap larger (`SetHeapSize`),
+and the memory it then gets is at addresses that follow on from the heap it has. The port already answers the game's imports
+by name, so, when the file is there and the kernel says there is no system resource:
+
+1. The four functions the game imports, `nn::os::AllocateAddressRegion`, `AllocateMemoryPages`, `FreeMemoryPages` and
+   `FreeAddressRegion`, are bound to the port's own (`runtime/svc.c`, `nx2_vamm_override`) in place of the SDK's.
+2. **Reserving** hands out addresses in the heap's part of the address space, just after the game's own heap. Nothing is
+   taken from the kernel yet. Up to 8192 stretches are noted, in the order of their addresses; a new one goes in the lowest
+   gap it fits (aligned to 64 KB, or to 2 MB when it is 2 MB or more, as the SDK aligns them), so that what is in use stays
+   low.
+3. **Asking for pages** makes the kernel's heap larger, far enough to reach the last page asked for. The heap's new pages
+   are zeroed by the kernel, as mapped pages are.
+4. **Giving pages back** clears them and keeps them: the heap can't have a hole made in it. A stretch given back frees its
+   addresses for the next that fits.
+5. Once a stretch has been handed out, the game's own heap can't change size (the stretches come after it): a later
+   `SetHeapSize` of another size is refused.
+
+The log has a line for the first calls of each kind, for every refusal (thinned out when there are many), and from time to
+time the sums:
+
+```
+[vamm] now: 4701 stretches, 2539 MB of addresses in them, 2522 MB of those asked for as pages; the heap is 2640 MB larger for them
+```
+
+### What it can't do
+
+- **It gives no more memory than there is.** The process has some 9146 MB; the port keeps about 314 MB and the game's heap
+  took 6190 MB, which leaves about 2640 MB where the game's table expects up to 2802 MB. When that runs out the kernel
+  refuses, the game is told "no memory", and the log has `REFUSED by the kernel: no more memory`. The game this was written
+  for was refused 23 times in a few minutes and went on; another may not, and nobody has seen what this one does after an
+  hour. (A game started over a title that *has* a system resource meets the same ceiling: see *Memory* under *Known limits*.)
+- **Memory is taken up to the highest page in use, and never given back.** A game that reserves much and fills little would
+  pay for all of it. The one tried fills nearly all it reserves (2522 of 2539 MB), so this cost it about 120 MB; another may
+  be far worse off.
+- **Only what the game imports is answered.** Code inside the SDK that uses its manager directly still finds it missing.
+  None was met in the game tried.
+- **It does nothing for the other allowances of the title the port is started over:** the memory for graphics ("remote
+  memory") and the services stay that title's. The log says what there is of each.
+- **Tested only with the Ocarina of Time port started over Donkey Kong Bananza,** on one console, with one version of the
+  system and of kaiHEN. The figures above are from that. The case of the file being there under a title that *has* a system
+  resource (where it should do nothing) was not run on a console.
+
+**If it goes wrong**, send `crash.txt` (or `log.txt`) as usual: the `[vamm]` lines in it say how far it got.
 
 ## Known limits
 
